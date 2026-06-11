@@ -226,7 +226,7 @@ class SimpleServer:
                     compression_enabled=False
                 )
 
-        self.server = socket_api if socket_api else SocketServer(address=address, chunk_size = chunks)
+        # self.server = socket_api if socket_api else SocketServer(address=address, chunk_size = chunks)
         if ipv6_config:
             self.server.dualstack_options = ipv6_config
         self.version = __version__
@@ -298,26 +298,30 @@ class SimpleServer:
         try:
             clientobj = ClientObject(self, *self.server.accept_client(self.allow_proxy))
             message = clientobj.receive()
-            if message.find(Constants.ACKNOWLEDGE) != -1:
-                clientobj.send(Constants.ACKNOWLEDGE)
-                clientresp = clientobj.receive()
-                if clientresp.find(Constants._OLD_ASKID) != -1 or clientresp.find(Constants.ASKID) != -1:
-                    gen_id = uuid4().int
-                    clientobj.id = gen_id
-                    clientobj.send({"ID": gen_id})
-                elif clientresp.get('cmd') == CMD.REQ_RECCON:
-                    #EXPERIMENTAL
-                    client = self.find_client_by_id(clientresp.get('id'))
-                    if not client:
-                        return None
-                    client.client = clientobj.client #Replace client backend
-                    client.send(CMD.REPL_CHNK_OK)
-                    client.isactive = True
-                    return None
+            if not isinstance(message, str) or message.find(Constants.ACKNOWLEDGE) == -1:
+                clientobj.close()
+                return None
+            clientobj.send(Constants.ACKNOWLEDGE)
+            clientresp = clientobj.receive()
+            if isinstance(clientresp, str) and (
+                    clientresp.find(Constants._OLD_ASKID) != -1 or clientresp.find(Constants.ASKID) != -1):
+                gen_id = uuid4().int
+                clientobj.id = gen_id
+                clientobj.send({"ID": gen_id})
                 self.clients.append(clientobj)
                 return clientobj
-            else:
-                clientobj.close()
+            elif isinstance(clientresp, dict) and clientresp.get('cmd') == CMD.REQ_RECCON:
+                #EXPERIMENTAL
+                client = self.find_client_by_id(clientresp.get('id'))
+                if not client:
+                    clientobj.close()
+                    return None
+                client.client = clientobj.client #Replace client backend
+                client.send(CMD.REPL_CHNK_OK)
+                client.isactive = True
+                return None
+            clientobj.close()
+            return None
         except json.decoder.JSONDecodeError as e:
             return None
 

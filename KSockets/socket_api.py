@@ -3,48 +3,87 @@ KSockets.socket_api
 ~~~~~~~~~~~~~
 Lower level api for socket communication
 """
+from contextlib import contextmanager
 from functools import wraps
 import threading
 import socket
 import json
 import time
+from semver import Version
 from .exceptions import client_protocol_mismatch, compression_error
 from .constants import Constants as cnts
 from .packers import formatify, decodify, CompressionManager
+from .version import __version_semver__
 from . import options
 from loguru import logger
 import os
 
 logging = logger.bind(name="SimpleSocket")
-rx_lock = threading.Lock()
-tx_lock = threading.Lock()
+
+def _is_version_compatible(remote_version: str, local_version: str) -> bool:
+    """
+    Shared version compatibility rule used by message unpacking:
+    remote version must be compatible with local version.
+    """
+    parsed_remote = Version.parse(remote_version)
+    parsed_local = Version.parse(local_version)
+    return parsed_remote.is_compatible(parsed_local)
+
+def _validate_handshake_version(
+    remote_version: str,
+    local_version: str,
+    strict_missing: bool,
+    peer_label: str
+) -> bool:
+    """
+    Validate optional handshake version in transition mode.
+    Returns True when handshake may proceed, False otherwise.
+    """
+    if not remote_version:
+        if strict_missing:
+            logging.error(f"Handshake rejected: missing version from {peer_label}")
+            return False
+        logging.warning(f"Legacy handshake accepted without version from {peer_label}")
+        return True
+    try:
+        return _is_version_compatible(remote_version, local_version)
+    except ValueError:
+        logging.error(f"Handshake rejected: invalid version from {peer_label}: {remote_version}")
+        return False
+
 def synchronized_tx(func):
     """
     Make transmitting thread safe
     """
-    # Decorator to make the function thread-safe
     @wraps(func)
-    def wrapper(*args, **kwargs):
+    def wrapper(self, *args, **kwargs):
         thread_lock = kwargs.get("thread_lock", None)
         if isinstance(thread_lock, bool) and thread_lock or thread_lock is None:
-            with tx_lock:
-                return func(*args, **kwargs)
-        return func(*args, **kwargs)
+            client = kwargs.get("client", None)
+            with self._socket_lock(client if client else self.socket, tx=True):
+                return func(self, *args, **kwargs)
+        return func(self, *args, **kwargs)
     return wrapper
+
 def synchronized_rx(func):
     """
     Make receiving thread safe
     """
     @wraps(func)
-    def wrapper(*args, **kwargs):
+    def wrapper(self, *args, **kwargs):
         thread_lock = kwargs.get("thread_lock", None)
         if isinstance(thread_lock, bool) and thread_lock or thread_lock is None:
-            with rx_lock:
-                return func(*args, **kwargs)
-        return func(*args, **kwargs)
+            client = kwargs.get("client", None)
+            with self._socket_lock(client if client else self.socket, tx=False):
+                return func(self, *args, **kwargs)
+        return func(self, *args, **kwargs)
     return wrapper
 
 class SocketAPI:
+    _tx_locks = {}
+    _rx_locks = {}
+    _lock_registry_guard = threading.Lock()
+
     def __init__(self) -> None:
         """
         An API for sockets
@@ -52,6 +91,21 @@ class SocketAPI:
         self.chunk_size = None
         self.header_chunksize = None
         self.socket: socket.socket = None
+
+    @classmethod
+    @contextmanager
+    def _socket_lock(cls, sock: socket.socket, tx: bool):
+        if sock is None:
+            yield
+            return
+        registry = cls._tx_locks if tx else cls._rx_locks
+        key = id(sock)
+        with cls._lock_registry_guard:
+            if key not in registry:
+                registry[key] = threading.Lock()
+            lock = registry[key]
+        with lock:
+            yield
     @synchronized_tx
     def send_all(self, data, client: socket.socket = None, **kwargs):
         """
@@ -93,12 +147,13 @@ class SocketAPI:
             chunked = header['r']
         except (KeyError, json.decoder.JSONDecodeError):
             logging.debug("Data received violates protocol, Message is not json decodable")
-            return b''
+            return False
         if chunked > self.chunk_size:
             logging.debug("Data received violates protocol, Chunked size is greater than the server's chunk size")
-            return b''
-            # return b''
+            return False
         pre_processed_data = self._receive_chunks(client_target, total_len)
+        if pre_processed_data is False:
+            return False
         processed_data = self.decompress_bytes(pre_processed_data)
         return processed_data
     def _receive_chunks(self, client_target: socket.socket, total_len: int):
@@ -109,9 +164,13 @@ class SocketAPI:
             chunk_size = min(self.chunk_size, remaining)
             chunk = self._recvall(client_target, chunk_size)
             if not chunk:
-                break  
+                logging.debug("Data received violates protocol, connection closed mid-message")
+                return False
             data.extend(chunk)
             remaining -= len(chunk)
+        if len(data) != total_len:
+            logging.debug("Data received violates protocol, incomplete message")
+            return False
         return bytes(data)
             
     def _recvall(self, client: socket.socket, byte_target):
@@ -159,7 +218,13 @@ class SocketAPI:
         return decompressed
     
 class SocketClient(SocketAPI):
-    def __init__(self, socket_obj: socket.socket = None, address: tuple = None, chunk_size = 1024) -> None:
+    def __init__(
+        self,
+        socket_obj: socket.socket = None,
+        address: tuple = None,
+        chunk_size = 1024,
+        strict_version_handshake: bool = False
+    ) -> None:
         '''
         A client-side API for socket.
         Meant to bridge the functionality between SimpleSocket and Python sockets
@@ -174,6 +239,7 @@ class SocketClient(SocketAPI):
         self.address = address
         self.chunk_size = chunk_size # Suggested chunksize but server might enforce a preferred one
         self.header_chunksize = cnts.HEADER_CHUNKS
+        self.strict_version_handshake = strict_version_handshake
         #Init Socket
         self.socket = socket_obj 
         self._socket = None
@@ -215,11 +281,24 @@ class SocketClient(SocketAPI):
         self.socket.connect(self.address)
         #{ch:16892}
         try:
-            self.socket.sendall(formatify({'req': 'request-head'}, padding=cnts.INIT_BUF))
+            request_header = {'req': 'request-head', 'version': __version_semver__}
+            self.socket.sendall(formatify(request_header, padding=cnts.INIT_BUF))
             _raw_header = self.socket.recv(cnts.INIT_BUF)
             _message = decodify(_raw_header, padding=cnts.INIT_BUF)
             _initial_header = _message.get('ch', None)
             _compression_conf = _message.get('enc', None)
+            _server_version = _message.get('version', None)
+            if not _validate_handshake_version(
+                _server_version,
+                __version_semver__,
+                self.strict_version_handshake,
+                "server"
+            ):
+                self.close()
+                raise client_protocol_mismatch(
+                    "Server version is incompatible or missing during handshake.",
+                    property=self
+                )
             #sc indicates server allows client suggestion
             if _initial_header == 'sc': 
                 _packed_msg = json.dumps({'ch': self.header_chunksize})
@@ -252,7 +331,8 @@ class SocketServer(SocketAPI):
         enforce_chunks = True,
         dualstack_options = options.DUALSTACK_DISABLED, 
         compression_enabled: bool = True,
-        compression_level: int = 3
+        compression_level: int = 3,
+        strict_version_handshake: bool = False
     ) -> None:
         '''
         A server-side API for sockets.
@@ -275,6 +355,7 @@ class SocketServer(SocketAPI):
         self.enforce_chunks = enforce_chunks
         self.header_chunksize = cnts.HEADER_CHUNKS
         self.dualstack_options = dualstack_options
+        self.strict_version_handshake = strict_version_handshake
         self.socket = socket_obj
         self._socket = None
         if self.socket:
@@ -390,8 +471,19 @@ class SocketServer(SocketAPI):
                 request = decodify(client.recv(cnts.INIT_BUF), padding=cnts.INIT_BUF)
                 if request.get("req") != "request-head":
                     client.close()
+                    continue
+                client_version = request.get("version", None)
+                if not _validate_handshake_version(
+                    client_version,
+                    __version_semver__,
+                    self.strict_version_handshake,
+                    "client"
+                ):
+                    client.close()
+                    continue
                 header_data = {
-                    'ch': self.chunk_size
+                    'ch': self.chunk_size,
+                    'version': __version_semver__
                 }
                 if self._zstd_compression:
                     header_data['enc'] = f'{self._zstd_compression} {self._zstd_compression_level}'
