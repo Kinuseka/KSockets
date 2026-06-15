@@ -20,20 +20,25 @@ import os
 
 logging = logger.bind(name="SimpleSocket")
 
-def _is_version_compatible(remote_version: str, local_version: str) -> bool:
+def _is_version_compatible(remote_version: str, local_version: str, allow_newer: bool = False) -> bool:
     """
     Shared version compatibility rule used by message unpacking:
     remote version must be compatible with local version.
     """
     parsed_remote = Version.parse(remote_version)
     parsed_local = Version.parse(local_version)
-    return parsed_remote.is_compatible(parsed_local)
+    if parsed_remote.is_compatible(parsed_local):
+        return True
+    if allow_newer and parsed_remote.major == parsed_local.major:
+        return parsed_local.is_compatible(parsed_remote)
+    return False
 
 def _validate_handshake_version(
     remote_version: str,
     local_version: str,
     strict_missing: bool,
-    peer_label: str
+    peer_label: str,
+    allow_newer: bool = False
 ) -> bool:
     """
     Validate optional handshake version in transition mode.
@@ -46,7 +51,7 @@ def _validate_handshake_version(
         logging.warning(f"Legacy handshake accepted without version from {peer_label}")
         return True
     try:
-        return _is_version_compatible(remote_version, local_version)
+        return _is_version_compatible(remote_version, local_version, allow_newer=allow_newer)
     except ValueError:
         logging.error(f"Handshake rejected: invalid version from {peer_label}: {remote_version}")
         return False
@@ -223,7 +228,8 @@ class SocketClient(SocketAPI):
         socket_obj: socket.socket = None,
         address: tuple = None,
         chunk_size = 1024,
-        strict_version_handshake: bool = False
+        strict_version_handshake: bool = False,
+        allow_newer: bool = False
     ) -> None:
         '''
         A client-side API for socket.
@@ -240,6 +246,7 @@ class SocketClient(SocketAPI):
         self.chunk_size = chunk_size # Suggested chunksize but server might enforce a preferred one
         self.header_chunksize = cnts.HEADER_CHUNKS
         self.strict_version_handshake = strict_version_handshake
+        self.allow_newer = allow_newer
         #Init Socket
         self.socket = socket_obj 
         self._socket = None
@@ -292,7 +299,8 @@ class SocketClient(SocketAPI):
                 _server_version,
                 __version_semver__,
                 self.strict_version_handshake,
-                "server"
+                "server",
+                allow_newer=self.allow_newer
             ):
                 self.close()
                 raise client_protocol_mismatch(
@@ -332,7 +340,8 @@ class SocketServer(SocketAPI):
         dualstack_options = options.DUALSTACK_DISABLED, 
         compression_enabled: bool = True,
         compression_level: int = 3,
-        strict_version_handshake: bool = False
+        strict_version_handshake: bool = False,
+        allow_newer: bool = False
     ) -> None:
         '''
         A server-side API for sockets.
@@ -342,6 +351,7 @@ class SocketServer(SocketAPI):
         address: Address to bind to
         chunk_size: Size of the message chunks
         enforce_chunks: Force clients to use your chunk_size option [Recommended: True]
+        allow_newer: allows newer clients (may be unstable)
         '''
         self._zstd_compression = None
         self._zstd_compression_level = 0
@@ -356,6 +366,7 @@ class SocketServer(SocketAPI):
         self.header_chunksize = cnts.HEADER_CHUNKS
         self.dualstack_options = dualstack_options
         self.strict_version_handshake = strict_version_handshake
+        self.allow_newer = allow_newer
         self.socket = socket_obj
         self._socket = None
         if self.socket:
@@ -477,7 +488,8 @@ class SocketServer(SocketAPI):
                     client_version,
                     __version_semver__,
                     self.strict_version_handshake,
-                    "client"
+                    "client",
+                    allow_newer=self.allow_newer
                 ):
                     client.close()
                     continue
@@ -488,7 +500,7 @@ class SocketServer(SocketAPI):
                 if self._zstd_compression:
                     header_data['enc'] = f'{self._zstd_compression} {self._zstd_compression_level}'
                 client.sendall(formatify(header_data, padding=cnts.INIT_BUF))
-                return client, address, canon_address
+                return client, address, canon_address, client_version
             except (socket.timeout, BlockingIOError, OSError, socket.error):
                 time.sleep(0.5)
                 continue
